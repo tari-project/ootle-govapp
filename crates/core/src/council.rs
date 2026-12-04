@@ -60,9 +60,16 @@ impl CouncilState {
                     let Some(key) = public_key_of(requirement) else {
                         return Self::Unrecognised(format!("m-of-n requirement {requirement:?} is not a public key"));
                     };
-                    if !members.contains(&key) {
-                        members.push(key);
+                    if members.contains(&key) {
+                        return Self::Unrecognised(format!("m-of-n contains duplicate public key {key}"));
                     }
+                    members.push(key);
+                }
+                if *threshold == 0 || usize::from(*threshold) > members.len() {
+                    return Self::Unrecognised(format!(
+                        "m-of-n threshold {threshold} is out of range for {} council members",
+                        members.len()
+                    ));
                 }
                 Self::Seated(Council {
                     threshold: *threshold,
@@ -156,5 +163,39 @@ mod tests {
         };
         assert_eq!(council.count_approvals(&[key(1), key(1), key(9)]), 1);
         assert_eq!(council.count_approvals(&[key(1), key(3)]), 2);
+    }
+
+    fn raw_m_of_n_owner_rule(threshold: u16, keys: &[RistrettoPublicKeyBytes]) -> SubstateOwnerRule {
+        SubstateOwnerRule::ByAccessRule(AccessRule::Restricted(RestrictedAccessRule::Require(
+            RequireRule::MOfN(threshold, keys.iter().copied().map(RuleRequirement::from).collect()),
+        )))
+    }
+
+    #[test]
+    fn zero_and_out_of_bounds_thresholds_are_unrecognised() {
+        assert!(matches!(
+            CouncilState::from_owner_rule(&raw_m_of_n_owner_rule(0, &[])),
+            CouncilState::Unrecognised(_)
+        ));
+        assert!(matches!(
+            CouncilState::from_owner_rule(&raw_m_of_n_owner_rule(0, &[key(1), key(2)])),
+            CouncilState::Unrecognised(_)
+        ));
+        assert!(matches!(
+            CouncilState::from_owner_rule(&raw_m_of_n_owner_rule(4, &[key(1), key(2), key(3)])),
+            CouncilState::Unrecognised(_)
+        ));
+    }
+
+    #[test]
+    fn duplicate_member_requirements_in_m_of_n_are_unrecognised() {
+        assert!(matches!(
+            CouncilState::from_owner_rule(&council_owner_rule(2, &[key(1), key(1), key(2)])),
+            CouncilState::Unrecognised(_)
+        ));
+        assert!(matches!(
+            CouncilState::from_owner_rule(&council_owner_rule(3, &[key(1), key(1), key(2)])),
+            CouncilState::Unrecognised(_)
+        ));
     }
 }

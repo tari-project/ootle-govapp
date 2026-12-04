@@ -22,8 +22,9 @@ use gpui_kit::{
 use ootle_gov_core::{
     action::{ACTIVATION_LEAD_EPOCHS, GovernanceAction, format_bps},
     amount::parse_tari,
+    council::Council,
 };
-use ootle_gov_wallet::{KeyId, ProposeRequest, key_ref::format_key_id, store::ProposalRecord};
+use ootle_gov_wallet::{Account, KeyId, ProposeRequest, WalletKey, key_ref::format_key_id, store::ProposalRecord};
 use tari_template_lib_types::ComponentAddress;
 
 use crate::{runtime::io, session::Connection, ui};
@@ -76,26 +77,12 @@ impl ProposeView {
             return;
         };
         let accounts = session.owned_accounts();
-        if self
-            .fee_account
-            .is_none_or(|a| !accounts.iter().any(|x| x.component_address == a))
-        {
-            self.fee_account = accounts
-                .iter()
-                .find(|a| a.is_default)
-                .or(accounts.first())
-                .map(|a| a.component_address);
-        }
         let council_keys = session.council_keys();
-        let seal_is_member = self
-            .fee_account
-            .and_then(|a| accounts.iter().find(|x| x.component_address == a))
-            .is_some_and(|a| council_keys.iter().any(|k| k.public_key == a.owner_public_key));
-        if seal_is_member {
-            self.council_key = None;
-        } else if self.council_key.is_none() && council_keys.len() == 1 {
-            self.council_key = Some(council_keys[0].key_id);
-        }
+        let council = session.council().ok();
+        let (fee_account, council_key) =
+            reconcile_selection(self.fee_account, self.council_key, &accounts, &council_keys, council);
+        self.fee_account = fee_account;
+        self.council_key = council_key;
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,21 +143,21 @@ impl ProposeView {
             .map_err(|_| "Enter the activation epoch")?;
         let action = GovernanceAction::set_burn_rate(rate_bps, activation_epoch).map_err(|e| e.to_string())?;
         if let Some(current) = session.info.current_epoch {
-            let earliest = current + ACTIVATION_LEAD_EPOCHS;
+            let earliest = earliest_activation_epoch(current)
+                .ok_or_else(|| format!("Current epoch {current} is too large to schedule an activation"))?;
             if activation_epoch < earliest {
                 return Err(format!("The activation epoch must be at least {earliest}"));
             }
         }
         let max_fee = parse_tari(&self.max_fee.read(cx).value())?;
         let fee_account = self.fee_account.ok_or("Choose the account that pays the fee")?;
+        let council_keys = session.council_keys();
         let council_key = match self.council_key {
             Some(key_id) => Some(
-                session
-                    .keys
-                    .iter()
+                council_keys
+                    .into_iter()
                     .find(|k| k.key_id == key_id)
-                    .cloned()
-                    .ok_or("The selected council key is no longer in the wallet")?,
+                    .ok_or("The selected council key is no longer on the council")?,
             ),
             None => None,
         };
@@ -228,29 +215,36 @@ impl Render for ProposeView {
             .ok()
             .map(format_bps)
             .unwrap_or_default();
-        let activation_hint = match (current, self.activation.read(cx).value().trim().parse::<u64>().ok()) {
-            (Some(current), Some(activation)) if activation >= current + ACTIVATION_LEAD_EPOCHS => {
-                let window = activation - ACTIVATION_LEAD_EPOCHS - current;
+        let earliest = current.and_then(earliest_activation_epoch);
+        let activation_hint = match (
+            current,
+            earliest,
+            self.activation.read(cx).value().trim().parse::<u64>().ok(),
+        ) {
+            (Some(_), Some(earliest), Some(activation)) if activation >= earliest => {
+                let window = activation - earliest;
                 format!(
                     "Members have {window} epochs (≈ {} h at 20 min per epoch) to sign and submit, until epoch {}.",
                     window / 3,
                     activation - ACTIVATION_LEAD_EPOCHS
                 )
             },
-            (Some(current), _) => format!(
-                "The network is at epoch {current}. The earliest activation is {}; leave days for signatures (about \
-                 72 epochs a day).",
-                current + ACTIVATION_LEAD_EPOCHS
+            (Some(current), Some(earliest), _) => format!(
+                "The network is at epoch {current}. The earliest activation is {earliest}; leave days for signatures \
+                 (about 72 epochs a day)."
             ),
-            (None, _) => "The wallet cannot see the current epoch.".to_string(),
+            (Some(current), None, _) => format!("The network is at epoch {current}."),
+            (None, _, _) => "The wallet cannot see the current epoch.".to_string(),
         };
 
         let accounts = session.owned_accounts();
         let council_keys = session.council_keys();
+        let council = session.council().ok();
         let fee_account = self.fee_account;
         let account_buttons = accounts.iter().map(|account| {
             let address = account.component_address;
-            let member = council_keys.iter().any(|k| k.public_key == account.owner_public_key);
+            let member = council.is_some_and(|c| c.is_member(&account.owner_public_key)) ||
+                council_keys.iter().any(|k| k.public_key == account.owner_public_key);
             let label = format!(
                 "{}{}",
                 account.name.clone().unwrap_or_else(|| address.to_string()),
@@ -261,6 +255,8 @@ impl Render for ProposeView {
                 .selected(fee_account == Some(address))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.fee_account = Some(address);
+                    let conn = this.connection.clone();
+                    this.pick_defaults(&conn, cx);
                     cx.notify();
                 }))
         });
@@ -345,4 +341,147 @@ impl Render for ProposeView {
 
 fn div_w(child: impl IntoElement) -> gpui_kit::Div {
     gpui_kit::div().w(gpui_kit::px(240.)).child(child)
+}
+
+fn earliest_activation_epoch(current_epoch: u64) -> Option<u64> {
+    current_epoch.checked_add(ACTIVATION_LEAD_EPOCHS)
+}
+
+fn reconcile_selection(
+    fee_account: Option<ComponentAddress>,
+    council_key: Option<KeyId>,
+    accounts: &[Account],
+    council_keys: &[WalletKey],
+    council: Option<&Council>,
+) -> (Option<ComponentAddress>, Option<KeyId>) {
+    let fee_account = fee_account
+        .filter(|a| accounts.iter().any(|x| x.component_address == *a))
+        .or_else(|| {
+            accounts
+                .iter()
+                .find(|a| a.is_default)
+                .or(accounts.first())
+                .map(|a| a.component_address)
+        });
+
+    let council_key = council_key.filter(|id| council_keys.iter().any(|k| k.key_id == *id));
+
+    let seal_is_member = fee_account
+        .and_then(|a| accounts.iter().find(|x| x.component_address == a))
+        .is_some_and(|a| {
+            council.is_some_and(|c| c.is_member(&a.owner_public_key)) ||
+                council_keys.iter().any(|k| k.public_key == a.owner_public_key)
+        });
+
+    let council_key = if seal_is_member {
+        None
+    } else if council_key.is_none() && council_keys.len() == 1 {
+        Some(council_keys[0].key_id)
+    } else {
+        council_key
+    };
+
+    (fee_account, council_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use ootle_gov_wallet::key_ref::parse_key_id;
+    use tari_template_lib_types::crypto::RistrettoPublicKeyBytes;
+
+    use super::*;
+
+    fn pk(tag: u8) -> RistrettoPublicKeyBytes {
+        RistrettoPublicKeyBytes::from_bytes(&[tag; 32]).unwrap()
+    }
+
+    fn account(tag: u8, key_id: KeyId, owner_public_key: RistrettoPublicKeyBytes, is_default: bool) -> Account {
+        Account {
+            name: None,
+            component_address: ComponentAddress::from_array([tag; 32]),
+            view_only_key_id: key_id,
+            owner_key_id: Some(key_id),
+            owner_public_key,
+            birthday_epoch: Default::default(),
+            is_confirmed_on_chain: true,
+            is_default,
+        }
+    }
+
+    #[test]
+    fn reconcile_selection_clears_stale_council_key_and_picks_sole_member_key() {
+        let stale_id = parse_key_id("account/1").unwrap();
+        let active_id = parse_key_id("account/2").unwrap();
+        let fee_id = parse_key_id("account/0").unwrap();
+        let fee_acct = account(1, fee_id, pk(10), true);
+        let council = Council {
+            threshold: 2,
+            members: vec![pk(20), pk(30)],
+        };
+        let council_keys = vec![WalletKey {
+            key_id: active_id,
+            public_key: pk(20),
+        }];
+
+        let (selected_acct, selected_key) = reconcile_selection(
+            Some(fee_acct.component_address),
+            Some(stale_id),
+            std::slice::from_ref(&fee_acct),
+            &council_keys,
+            Some(&council),
+        );
+        assert_eq!(selected_acct, Some(fee_acct.component_address));
+        assert_eq!(selected_key, Some(active_id));
+    }
+
+    #[test]
+    fn switching_fee_account_between_member_and_non_member_updates_council_key() {
+        let member_id = parse_key_id("account/0").unwrap();
+        let other_id = parse_key_id("account/1").unwrap();
+        let member_acct = account(1, member_id, pk(20), true);
+        let payer_acct = account(2, other_id, pk(10), false);
+        let council = Council {
+            threshold: 2,
+            members: vec![pk(20), pk(30)],
+        };
+        let council_keys = vec![WalletKey {
+            key_id: member_id,
+            public_key: pk(20),
+        }];
+        let accounts = vec![member_acct.clone(), payer_acct.clone()];
+
+        // Default member fee account needs no separate council key.
+        let (acct, key) = reconcile_selection(None, None, &accounts, &council_keys, Some(&council));
+        assert_eq!(acct, Some(member_acct.component_address));
+        assert_eq!(key, None);
+
+        // Switching fee account to non-member auto-selects the sole council key.
+        let (acct, key) = reconcile_selection(
+            Some(payer_acct.component_address),
+            key,
+            &accounts,
+            &council_keys,
+            Some(&council),
+        );
+        assert_eq!(acct, Some(payer_acct.component_address));
+        assert_eq!(key, Some(member_id));
+
+        // Switching back to the member fee account clears the redundant council key.
+        let (acct, key) = reconcile_selection(
+            Some(member_acct.component_address),
+            key,
+            &accounts,
+            &council_keys,
+            Some(&council),
+        );
+        assert_eq!(acct, Some(member_acct.component_address));
+        assert_eq!(key, None);
+    }
+
+    #[test]
+    fn earliest_activation_epoch_checks_overflow() {
+        assert_eq!(earliest_activation_epoch(10), Some(10 + ACTIVATION_LEAD_EPOCHS));
+        assert_eq!(earliest_activation_epoch(u64::MAX), None);
+        assert_eq!(earliest_activation_epoch(u64::MAX - 1), None);
+    }
 }

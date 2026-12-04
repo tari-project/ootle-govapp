@@ -19,6 +19,9 @@ pub fn parse_key_id(s: &str) -> Result<KeyId, String> {
         .trim()
         .split_once('/')
         .ok_or_else(|| format!("`{s}` is not a key id; expected e.g. account/0, transactions/3 or imported/1"))?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("`{index}` is not a key index"));
+    }
     let index = u64::from_str(index).map_err(|_| format!("`{index}` is not a key index"))?;
     match kind {
         "imported" => Ok(KeyId::Imported { local_key_id: index }),
@@ -49,5 +52,7 @@ mod tests {
     fn non_signing_branches_are_refused() {
         assert!(parse_key_id("stealth_mask/0").is_err());
         assert!(parse_key_id("account").is_err());
+        assert!(parse_key_id("account/+0").is_err());
+        assert!(parse_key_id("imported/+1").is_err());
     }
 }

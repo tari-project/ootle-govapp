@@ -3,8 +3,9 @@
 
 use std::{
     fs,
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -45,7 +46,27 @@ impl ProposalRecord {
     }
 
     pub fn decode_signatures(&self) -> Result<Vec<SignatureV1>, PayloadError> {
-        self.signatures.iter().map(|s| decode_signature(s)).collect()
+        let proposal = self.decode_proposal()?;
+        let message_hash = proposal.message_hash();
+        let mut out = Vec::with_capacity(self.signatures.len());
+        for armored in &self.signatures {
+            let signature = decode_signature(armored)?;
+            if signature.message_hash != message_hash {
+                return Err(PayloadError::Decode(format!(
+                    "stored signature is for proposal {}, expected {}",
+                    signature.fingerprint(),
+                    proposal.fingerprint()
+                )));
+            }
+            if !signature.signature.verify_message(message_hash) {
+                return Err(PayloadError::Decode(format!(
+                    "stored signature from {} does not verify",
+                    signature.public_key()
+                )));
+            }
+            out.push(signature);
+        }
+        Ok(out)
     }
 
     /// Keys the submitted transaction will be signed by, apart from the collected co-signatures.
@@ -54,12 +75,25 @@ impl ProposalRecord {
         if summary.seal_signer_authorized {
             keys.push(summary.seal_public_key);
         }
-        keys.extend(self.council_public_key);
+        if let (Some(key_id), Some(public_key)) = (self.council_key_id, self.council_public_key) {
+            let valid_binding = key_id != self.seal_key_id || public_key == summary.seal_public_key;
+            if valid_binding && !keys.contains(&public_key) {
+                keys.push(public_key);
+            }
+        }
         keys
     }
 
     /// Distinct council members among every signer of the submitted transaction.
     pub fn approvals(&self, summary: &ProposalSummary, council: &Council) -> Result<usize, PayloadError> {
+        let proposal = self.decode_proposal()?;
+        if summary.message_hash != proposal.message_hash() {
+            return Err(PayloadError::Decode(format!(
+                "summary is for proposal {}, expected {}",
+                summary.fingerprint,
+                proposal.fingerprint()
+            )));
+        }
         let signatures = self.decode_signatures()?;
         let own = self.own_signers(summary);
         Ok(council.count_approvals(own.iter().chain(signatures.iter().map(|s| s.public_key()))))
@@ -72,11 +106,15 @@ impl ProposalRecord {
         summary: &ProposalSummary,
         council: &Council,
     ) -> Result<SignatureV1, AddSignatureError> {
+        let proposal = self.decode_proposal()?;
+        if summary.message_hash != proposal.message_hash() {
+            return Err(SignatureError::WrongProposal(summary.fingerprint.to_string()).into());
+        }
         let signature = decode_signature(armored)?;
         summary.verify_signature(&signature, council)?;
+        let existing = self.decode_signatures()?;
         let key = *signature.public_key();
-        let already = self.own_signers(summary).contains(&key) ||
-            self.decode_signatures()?.iter().any(|s| *s.public_key() == key);
+        let already = self.own_signers(summary).contains(&key) || existing.iter().any(|s| *s.public_key() == key);
         if already {
             return Err(SignatureError::Duplicate(key).into());
         }
@@ -188,27 +226,47 @@ impl Store {
     /// Newest first.
     pub fn signing_records(&self) -> io::Result<Vec<SigningRecord>> {
         let mut records: Vec<SigningRecord> = read_dir_json(&self.root.join("signing"))?;
-        records.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        records.sort_by_key(|r| (std::cmp::Reverse(r.created_at), std::cmp::Reverse(r.request_id)));
         Ok(records)
     }
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(value).map_err(io::Error::other)?)?;
-    fs::rename(tmp, path)
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("record.json");
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn read_dir_json<T: for<'de> Deserialize<'de>>(dir: &Path) -> io::Result<Vec<T>> {
-    let mut out = Vec::new();
+    let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "json") {
-            let bytes = fs::read(&path)?;
-            match serde_json::from_slice(&bytes) {
-                Ok(record) => out.push(record),
-                Err(e) => return Err(io::Error::other(format!("{}: {e}", path.display()))),
-            }
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = fs::read(&path)?;
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => out.push(record),
+            Err(e) => return Err(io::Error::other(format!("{}: {e}", path.display()))),
         }
     }
     Ok(out)
