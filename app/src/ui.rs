@@ -119,7 +119,9 @@ fn save_to_file(text: String, file_name: String, cx: &mut App) {
     .detach();
 }
 
-/// Asks for a file and resolves with its text, or `None` if cancelled or unreadable.
+pub const MAX_OPEN_FILE_BYTES: usize = ootle_gov_core::armor::MAX_PAYLOAD_BYTES * 4;
+
+/// Asks for a file and resolves with its text, or `None` if cancelled, non-regular, oversized or unreadable.
 pub async fn open_file(cx: &gpui_kit::AsyncApp) -> Option<String> {
     let prompt = cx.update(|cx| {
         cx.prompt_for_paths(PathPromptOptions {
@@ -130,5 +132,51 @@ pub async fn open_file(cx: &gpui_kit::AsyncApp) -> Option<String> {
         })
     });
     let path = prompt.await.ok()?.ok()??.into_iter().next()?;
-    std::fs::read_to_string(path).ok()
+    crate::runtime::io(async move { read_text_file(&path) }).await
+}
+
+pub(crate) fn read_text_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_OPEN_FILE_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take((MAX_OPEN_FILE_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_OPEN_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_text_file_rejects_oversized_and_directory_paths() {
+        let dir = std::env::temp_dir().join(format!("ootle-gov-ui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("proposal.txt");
+        std::fs::write(&valid, "-----BEGIN OOTLE GOVERNANCE PROPOSAL-----\n").unwrap();
+        assert_eq!(
+            read_text_file(&valid).as_deref(),
+            Some("-----BEGIN OOTLE GOVERNANCE PROPOSAL-----\n")
+        );
+
+        let oversized = dir.join("oversized.txt");
+        std::fs::write(&oversized, "A".repeat(MAX_OPEN_FILE_BYTES + 1)).unwrap();
+        assert_eq!(
+            read_text_file(&oversized),
+            None,
+            "files larger than MAX_OPEN_FILE_BYTES must be rejected before reading into memory"
+        );
+        assert_eq!(read_text_file(&dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

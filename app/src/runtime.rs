@@ -24,3 +24,8 @@ where
 {
     runtime().spawn(future).await.expect("wallet task panicked")
 }
+
+#[cfg(test)]
+pub(crate) fn runtime_block_on<F: Future>(future: F) -> F::Output {
+    runtime().block_on(future)
+}
