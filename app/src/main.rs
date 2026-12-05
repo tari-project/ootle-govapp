@@ -65,10 +65,13 @@ impl AppView {
         let collect = cx.new(|cx| CollectView::new(connection.clone(), window, cx));
         let settings = cx.new(|cx| SettingsView::new(connection.clone(), keyring_error, window, cx));
 
-        // Connect straight away when this network's key is already stored.
-        let network = connection.read(cx).config.network;
-        let tab = if config::load_api_key(network).is_some() {
-            settings.update(cx, |settings, cx| settings.connect(cx));
+        // Connect straight away when this network's key is already stored, without rewriting config or keyring.
+        let (network, url) = {
+            let cfg = &connection.read(cx).config;
+            (cfg.network, cfg.endpoint(cfg.network))
+        };
+        let tab = if let Some(api_key) = config::load_api_key(network) {
+            connection.update(cx, |c, cx| c.connect(url, api_key, network, cx));
             0
         } else {
             3

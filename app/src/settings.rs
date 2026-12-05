@@ -22,7 +22,7 @@ use gpui_kit::{
 use ootle_gov_core::Network;
 
 use crate::{
-    config::{NETWORKS, env_api_key, load_api_key, save_api_key},
+    config::{NETWORKS, env_api_key, env_walletd_url, load_api_key, normalize_non_empty, save_api_key},
     session::{Connection, Status},
     ui,
 };
@@ -77,22 +77,67 @@ impl SettingsView {
     /// Saves the endpoint and key, then connects.
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         let network = self.network;
-        let url = self.url.read(cx).value().trim().to_string();
-        let api_key = self.api_key.read(cx).value().trim().to_string();
-        let from_env = env_api_key().is_some_and(|k| k == api_key);
-        self.keyring_error = (!from_env)
+        let raw_url = self.url.read(cx).value().to_string();
+        let raw_api_key = self.api_key.read(cx).value().to_string();
+        let env_url = env_walletd_url();
+        let env_key = env_api_key();
+        let prepared = self.connection.update(cx, |connection, cx| {
+            match prepare_connect_update(
+                &mut connection.config,
+                network,
+                &raw_url,
+                &raw_api_key,
+                env_url.as_deref(),
+                env_key.as_deref(),
+            ) {
+                Ok(values) => Ok(values),
+                Err(err) => {
+                    connection.fail_validation(err, cx);
+                    Err(())
+                },
+            }
+        });
+        let Ok((url, api_key, persist_key)) = prepared else {
+            cx.notify();
+            return;
+        };
+        self.keyring_error = persist_key
             .then(|| save_api_key(network, &api_key).err())
             .flatten()
             .map(|e| {
                 format!("The API key could not be stored in the OS keyring ({e}); it lasts for this session only.")
             });
         self.connection.update(cx, |connection, cx| {
-            connection.config.network = network;
-            connection.config.set_endpoint(network, url.clone());
             let _ = connection.config.save();
             connection.connect(url, api_key, network, cx);
         });
     }
+}
+
+fn prepare_connect_update(
+    config: &mut crate::config::Config,
+    network: Network,
+    raw_url: &str,
+    raw_api_key: &str,
+    env_url: Option<&str>,
+    env_key: Option<&str>,
+) -> Result<(String, String, bool), String> {
+    let url = normalize_non_empty(raw_url).ok_or_else(|| "Enter the walletd JSON-RPC URL".to_string())?;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("The walletd JSON-RPC URL must start with http:// or https://".to_string());
+    }
+    let api_key = normalize_non_empty(raw_api_key).ok_or_else(|| "Enter the walletd API key".to_string())?;
+
+    let url_from_env = env_url.and_then(normalize_non_empty).is_some_and(|env_u| env_u == url);
+    let key_from_env = env_key
+        .and_then(normalize_non_empty)
+        .is_some_and(|env_k| env_k == api_key);
+
+    config.network = network;
+    if !url_from_env {
+        config.set_endpoint(network, url.clone());
+    }
+    Ok((url, api_key, !key_from_env))
 }
 
 impl Render for SettingsView {
@@ -149,5 +194,60 @@ impl Render for SettingsView {
                     )
                     .children(self.keyring_error.clone().map(|e| ui::error(e, cx))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn env_walletd_url_does_not_overwrite_saved_endpoint_and_blank_inputs_are_refused() {
+        let mut config = Config::default();
+        config.set_endpoint(Network::MainNet, "https://mainnet-walletd.example/json_rpc".to_string());
+
+        let (url, key, persist_key) = prepare_connect_update(
+            &mut config,
+            Network::MainNet,
+            "http://127.0.0.1:9999/json_rpc",
+            "tw_session_token",
+            Some("http://127.0.0.1:9999/json_rpc"),
+            Some("tw_session_token"),
+        )
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:9999/json_rpc");
+        assert_eq!(key, "tw_session_token");
+        assert!(!persist_key);
+        assert_eq!(
+            config.endpoints.get(Network::MainNet.as_key_str()).map(String::as_str),
+            Some("https://mainnet-walletd.example/json_rpc"),
+            "session OOTLE_GOV_WALLETD_URL must not overwrite saved per-network endpoint"
+        );
+
+        // Blank URL, non-HTTP(S) URL, or blank API key must be rejected before mutating config or keyring.
+        assert!(prepare_connect_update(&mut config, Network::LocalNet, "   ", "tw_key", None, None).is_err());
+        assert!(
+            prepare_connect_update(
+                &mut config,
+                Network::LocalNet,
+                "127.0.0.1:5100/json_rpc",
+                "tw_key",
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_connect_update(
+                &mut config,
+                Network::LocalNet,
+                "http://127.0.0.1:5100/json_rpc",
+                "   ",
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 }
